@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lifeform — 3D Torus Life Simulator</title>
+<meta name="claude:search" content="A GPU-accelerated cellular life simulator (Conway's Game of Life and other rules) whose world is wrapped onto a 3D torus, ray-marched in WebGL2 shaders. Orbit the glowing donut, slowly roll the map around the tube so inner becomes outer, paint living cells, stamp gliders and guns, unwrap it flat, or run it as a self-cycling screensaver. Also known as a cellular automaton sandbox or toroidal Game of Life.">
+<style>
+:root{--bg:#05070c;--panel:rgba(13,17,27,.74);--line:rgba(255,255,255,.09);--tx:#e8edf5;--mu:#8793a8;--ac:#37e6c8;color-scheme:dark}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:13px/1.35 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+button,select,input{font:inherit;color:inherit}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="gl" aria-label="Life simulation"></canvas>
+<div id="ring" hidden></div>
+
+<style>
+#ring{position:fixed;left:0;top:0;border:1px solid rgba(255,255,255,.55);border-radius:50%;pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,.4);will-change:transform}
+#ring.er{border-color:rgba(255,120,120,.9)}
+#hud{position:fixed;left:max(12px,env(safe-area-inset-left));top:max(12px,env(safe-area-inset-top));padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-radius:14px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);min-width:178px;pointer-events:none}
+#hud .ttl{display:flex;flex-direction:column;margin-bottom:8px}
+#hud .ttl b{font-size:15px;letter-spacing:.04em}
+#hud .ttl span{color:var(--mu);font-size:11px}
+#stats{display:grid;grid-template-columns:auto auto;gap:3px 16px;margin:0;font-variant-numeric:tabular-nums}
+#stats dt{color:var(--mu)}
+#stats dd{margin:0;text-align:right}
+#gpu{margin-top:8px;color:var(--mu);font-size:10.5px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#help{margin-top:6px;color:var(--mu);font-size:10.5px;max-width:200px;line-height:1.45}
+@media (max-width:640px){#help{display:none}}
+</style>
+<header id="hud">
+  <div class="ttl"><b>LIFEFORM</b><span>Life on a 3D torus · WebGL2</span></div>
+  <dl id="stats">
+    <dt>FPS</dt><dd id="sFps">–</dd>
+    <dt>Generations/s</dt><dd id="sGps">–</dd>
+    <dt>Throughput</dt><dd id="sCps">–</dd>
+    <dt>Generation</dt><dd id="sGen">0</dd>
+    <dt>World</dt><dd id="sGrid">–</dd>
+  </dl>
+  <div id="gpu"></div>
+  <div id="help">Drag on the torus: paint · Drag empty space or right-drag: orbit · Wheel: zoom · Shift: erase · Space: play · N: step · R: random · C: clear · V: flat/torus · Z: screensaver · Q: rotate stamp</div>
+</header>
+
+<style>
+#bar{position:fixed;left:50%;transform:translateX(-50%);bottom:max(12px,env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;justify-content:center;gap:8px;max-width:calc(100vw - 20px);padding:8px;background:var(--panel);border:1px solid var(--line);border-radius:18px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+.grp{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center}
+.grp+.grp{padding-left:8px;border-left:1px solid var(--line)}
+@media (max-width:760px){.grp+.grp{border-left:0;padding-left:0}}
+.btn,select{height:32px;padding:0 11px;border-radius:10px;border:1px solid var(--line);background:rgba(255,255,255,.05);cursor:pointer;transition:background .15s,border-color .15s}
+select{padding-right:6px;max-width:220px;color-scheme:dark}
+.btn:hover,select:hover{background:rgba(255,255,255,.1)}
+.btn:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+.btn.pri{background:var(--ac);border-color:var(--ac);color:#04110e;font-weight:700;min-width:42px}
+.btn.pri:hover{background:#5cf0d8}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg .btn{border:0;border-radius:0;background:transparent}
+.seg .btn.on{background:rgba(55,230,200,.2);color:var(--ac)}
+.sl{display:flex;align-items:center;gap:6px;color:var(--mu);font-size:11px}
+.sl output{min-width:44px;color:var(--tx);font-variant-numeric:tabular-nums;font-size:11px}
+input[type=range]{width:96px;accent-color:var(--ac);height:32px;margin:0;background:transparent;touch-action:pan-y}
+@media (max-width:760px){input[type=range]{width:78px}.btn,select{height:36px}}
+#nogl{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;background:var(--bg);font-size:15px;color:var(--mu)}
+body.saver #hud,body.saver #bar{opacity:0;pointer-events:none;transition:opacity .6s}
+body.saver canvas{cursor:none}
+#toast{position:fixed;left:50%;top:max(18px,env(safe-area-inset-top));transform:translateX(-50%);padding:8px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);color:var(--mu);opacity:0;pointer-events:none;transition:opacity .5s}
+#toast.on{opacity:1}
+</style>
+<nav id="bar" aria-label="Controls">
+  <div class="grp">
+    <button id="play" class="btn pri" title="Play / Pause (Space)">❚❚</button>
+    <button id="step" class="btn" title="Step one generation (N)">Step</button>
+    <label class="sl">Speed<input id="speed" type="range" min="0" max="10" step="1" value="2"><output id="spLbl"></output></label>
+  </div>
+  <div class="grp">
+    <select id="rule" title="Rule" aria-label="Rule"></select>
+    <select id="grid" title="World size" aria-label="World size"></select>
+    <select id="theme" title="Colour theme" aria-label="Colour theme"></select>
+  </div>
+  <div class="grp">
+    <div class="seg" role="group" aria-label="Tool">
+      <button id="tDraw" class="btn on">Draw</button>
+      <button id="tErase" class="btn">Erase</button>
+      <button id="tStamp" class="btn">Stamp</button>
+      <button id="tOrbit" class="btn">Orbit</button>
+    </div>
+    <select id="pat" title="Stamp pattern" aria-label="Stamp pattern"></select>
+    <label class="sl">Brush<input id="brush" type="range" min="1" max="48" value="3"><output id="brLbl"></output></label>
+  </div>
+  <div class="grp">
+    <div class="seg" role="group" aria-label="View">
+      <button id="vTorus" class="btn on">Torus</button>
+      <button id="vFlat" class="btn">Flat</button>
+    </div>
+    <button id="spin" class="btn on" title="Auto-rotate (G)">Spin</button>
+    <label class="sl" title="Slowly slide the map around the tube, so the inner side becomes the outer side">Tube roll<input id="roll" type="range" min="-4" max="4" step="0.1" value="0.8"><output id="rollLbl"></output></label>
+    <label class="sl" title="Slowly slide the map around the big ring">Ring drift<input id="drift" type="range" min="-4" max="4" step="0.1" value="0"><output id="driftLbl"></output></label>
+    <button id="saver" class="btn" title="Screensaver mode (Z)">Screensaver</button>
+  </div>
+  <div class="grp">
+    <button id="rand" class="btn" title="Random soup (R)">Randomize</button>
+    <button id="clear" class="btn" title="Clear (C)">Clear</button>
+    <button id="fit" class="btn" title="Fit view (F)">Fit</button>
+  </div>
+</nav>
+<div id="toast">Move the mouse or press any key to exit screensaver</div>
+<div id="nogl" hidden>This simulator needs WebGL2, which your browser or device doesn't provide.</div>
+
+<script>
+(()=>{
+'use strict';
+const $=s=>document.querySelector(s);
+const canvas=$('#gl'),ring=$('#ring');
+const gl=canvas.getContext('webgl2',{antialias:false,alpha:false,depth:false,stencil:false,powerPreference:'high-performance',preserveDrawingBuffer:false,desynchronized:true});
+if(!gl){$('#nogl').hidden=false;return;}
+
+/* ---------- data ---------- */
+const RULES=[
+ {n:"Conway's Life",b:'3',s:'23',c:2,d:.28},
+ {n:'HighLife',b:'36',s:'23',c:2,d:.28},
+ {n:'Day & Night',b:'3678',s:'34678',c:2,d:.46},
+ {n:'Seeds',b:'2',s:'',c:2,d:.08},
+ {n:'Life without Death',b:'3',s:'012345678',c:2,d:.03},
+ {n:'Diamoeba',b:'35678',s:'5678',c:2,d:.45},
+ {n:'Maze',b:'3',s:'12345',c:2,d:.06},
+ {n:"Brian's Brain",b:'2',s:'',c:3,d:.18},
+ {n:'Star Wars',b:'2',s:'345',c:4,d:.2},
+ {n:'Frogs',b:'34',s:'12',c:3,d:.3},
+ {n:'Fireworks',b:'13',s:'2',c:21,d:.05},
+ {n:'Bombers',b:'345',s:'458',c:25,d:.1}
+];
+const THEMES=[
+ {n:'Aurora',c0:'#ffffff',c1:'#34e0c8',c2:'#7a5cff',bg:'#05070d',glow:'#1fb8c9'},
+ {n:'Ember',c0:'#fff4c2',c1:'#ff9a2e',c2:'#c2261b',bg:'#0b0504',glow:'#ff6a1a'},
+ {n:'Bio',c0:'#f4ffd9',c1:'#8de05b',c2:'#1f9d6b',bg:'#040a06',glow:'#3fe08a'},
+ {n:'Neon',c0:'#ffffff',c1:'#ff3df2',c2:'#3d6bff',bg:'#06030c',glow:'#b13dff'},
+ {n:'Mono',c0:'#ffffff',c1:'#bfc7d1',c2:'#6b7480',bg:'#08090b',glow:'#8a94a3'}
+];
+const PATS={
+ 'Glider':['.O.','..O','OOO'],
+ 'Lightweight spaceship':['.O..O','O....','O...O','OOOO.'],
+ 'R-pentomino':['.OO','OO.','.O.'],
+ 'Acorn':['.O.....','...O...','OO..OOO'],
+ 'Diehard':['......O.','OO......','.O...OOO'],
+ 'Gosper glider gun':[
+  '........................O...........',
+  '......................O.O...........',
+  '............OO......OO............OO',
+  '...........O...O....OO............OO',
+  'OO........O.....O...OO..............',
+  'OO........O...O.OO....O.O...........',
+  '..........O.....O.......O...........',
+  '...........O...O....................',
+  '............OO......................']
+};
+const SPEEDS=[.25,.5,1,2,4,8,16,32,64,128,'MAX'];
+const MAXI=SPEEDS.length-1;
+const FOCAL=2.0;
+const hex=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255);
+
+/* ---------- shaders ---------- */
+const VS=`#version 300 es
+void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}`;
+
+// One generation. Hardware REPEAT wrap + constant-offset fetches = 9 cached texture reads, no branches in the neighbour sum.
+const FS_SIM=`#version 300 es
+precision highp float;precision highp int;
+uniform sampler2D uS;uniform vec2 uInv;uniform int uB,uSu,uC,uDecay;
+out vec4 o;
+int a(vec4 t){return int(t.r*255.0+0.5)==1?1:0;}
+void main(){
+ vec2 uv=gl_FragCoord.xy*uInv;
+ vec4 c=texelFetch(uS,ivec2(gl_FragCoord.xy),0);
+ int n=a(textureOffset(uS,uv,ivec2(-1,-1)))+a(textureOffset(uS,uv,ivec2(0,-1)))+a(textureOffset(uS,uv,ivec2(1,-1)))
+      +a(textureOffset(uS,uv,ivec2(-1,0)))+a(textureOffset(uS,uv,ivec2(1,0)))
+      +a(textureOffset(uS,uv,ivec2(-1,1)))+a(textureOffset(uS,uv,ivec2(0,1)))+a(textureOffset(uS,uv,ivec2(1,1)));
+ int s=int(c.r*255.0+0.5);
+ int ns;
+ if(s==0)ns=((uB>>n)&1);
+ else if(s==1)ns=((uSu>>n)&1)==1?1:(uC>2?2:0);
+ else ns=(s+1>=uC)?0:s+1;
+ float ag=c.g*255.0;
+ ag=(ns==1&&s==1)?min(ag+1.0,255.0):0.0;
+ float tr=ns==1?255.0:max(c.b*255.0-float(uDecay),0.0);
+ o=vec4(float(ns),ag,tr,255.0)/255.0;
+}`;
+
+const FS_BRUSH=`#version 300 es
+precision highp float;precision highp int;
+uniform sampler2D uS;uniform vec2 uA,uB,uN;uniform float uR,uSpray;uniform int uMode;uniform uint uSeed;
+out vec4 o;
+uint pcg(uint v){uint s=v*747796405u+2891336453u;uint w=((s>>((s>>28u)+4u))^s)*277803737u;return (w>>22u)^w;}
+vec2 mi(vec2 d){return d-uN*floor(d/uN+0.5);}
+void main(){
+ vec4 c=texelFetch(uS,ivec2(gl_FragCoord.xy),0);
+ vec2 f=gl_FragCoord.xy;
+ vec2 ba=mi(uB-uA),pa=mi(f-uA);
+ float h=clamp(dot(pa,ba)/max(dot(ba,ba),1e-6),0.0,1.0);
+ float d=length(pa-ba*h);
+ if(d<=uR){
+  if(uMode==0)c=vec4(0.0,0.0,0.0,1.0);
+  else{
+   uvec2 q=uvec2(gl_FragCoord.xy);
+   float r=float(pcg(q.x+pcg(q.y+uSeed)))/4294967295.0;
+   if(r<uSpray)c=vec4(1.0/255.0,0.0,1.0,1.0);
+  }
+ }
+ o=c;
+}`;
+
+const FS_RAND=`#version 300 es
+precision highp float;precision highp int;
+uniform float uD;uniform uint uSeed;
+out vec4 o;
+uint pcg(uint v){uint s=v*747796405u+2891336453u;uint w=((s>>((s>>28u)+4u))^s)*277803737u;return (w>>22u)^w;}
+void main(){
+ uvec2 q=uvec2(gl_FragCoord.xy);
+ float r=float(pcg(q.x+pcg(q.y+uSeed)))/4294967295.0;
+ float s=r<uD?1.0:0.0;
+ o=vec4(s/255.0,0.0,s,1.0);
+}`;
+
+const FS_VIEW=`#version 300 es
+precision highp float;precision highp int;
+uniform sampler2D uS;uniform vec2 uRes,uCam,uN;uniform float uZoom,uStates;
+uniform vec3 uBg,uGlow,uC0,uC1,uC2;
+out vec4 o;
+vec3 shade(vec4 t){
+ float s=floor(t.r*255.0+0.5);
+ vec3 col=uBg+uGlow*(t.b*t.b)*0.42;
+ if(s>0.5){
+  if(s<1.5){
+   float a=sqrt(clamp(t.g*255.0/140.0,0.0,1.0));
+   col=a<0.5?mix(uC0,uC1,a*2.0):mix(uC1,uC2,(a-0.5)*2.0);
+  }else{
+   float f=(s-1.0)/max(uStates-1.0,1.0);
+   col=mix(uGlow*1.1,uBg,0.05+0.85*f);
+  }
+ }
+ return col;
+}
+vec4 cell(vec2 sp){
+ vec2 cp=floor(sp);
+ float inside=(cp.x>=0.0&&cp.y>=0.0&&cp.x<uN.x&&cp.y<uN.y)?1.0:0.3;
+ vec2 w=cp-uN*floor(cp/uN);
+ return vec4(shade(texelFetch(uS,ivec2(w),0)),inside);
+}
+void main(){
+ vec2 p=uCam+(gl_FragCoord.xy-0.5*uRes)/uZoom;
+ vec4 r;
+ if(uZoom>=1.0){
+  r=cell(p);
+ }else{
+  int k=int(min(4.0,ceil(1.0/uZoom)));
+  vec4 acc=vec4(0.0);
+  for(int j=0;j<4;j++){if(j>=k)break;
+   for(int i=0;i<4;i++){if(i>=k)break;
+    acc+=cell(p+((vec2(float(i),float(j))+0.5)/float(k)-0.5)/uZoom);
+   }}
+  r=acc/float(k*k);
+ }
+ vec3 col=r.rgb*r.a;
+ if(uZoom>=6.0){
+  vec2 g=abs(fract(p)-0.5);
+  float w=1.0/uZoom;
+  vec2 e=step(0.5-w*0.75,g);
+  float ln=max(e.x,e.y);
+  col+=vec3(0.5)*ln*0.07*min(1.0,(uZoom-6.0)/10.0)*r.a;
+ }
+ o=vec4(col,1.0);
+}`;
+
+
+const FS_TORUS=`#version 300 es
+precision highp float;precision highp int;
+uniform sampler2D uS;uniform vec2 uRes,uGrid,uOff;uniform vec3 uRo,uF,uR,uU;uniform float uFocal,uStates;
+uniform vec3 uBg,uGlow,uC0,uC1,uC2;
+out vec4 o;
+const float R0=1.0,r0=0.5,PI=3.14159265;
+vec3 shade(vec4 t){
+ float s=floor(t.r*255.0+0.5);
+ vec3 col=uBg+uGlow*(t.b*t.b)*0.42;
+ if(s>0.5){
+  if(s<1.5){
+   float a=sqrt(clamp(t.g*255.0/140.0,0.0,1.0));
+   col=a<0.5?mix(uC0,uC1,a*2.0):mix(uC1,uC2,(a-0.5)*2.0);
+  }else{
+   float f=(s-1.0)/max(uStates-1.0,1.0);
+   col=mix(uGlow*1.1,uBg,0.05+0.85*f);
+  }
+ }
+ return col;
+}
+float sd(vec3 p){return length(vec2(length(p.xz)-R0,p.y))-r0;}
+// cell colour at a surface point, box-filtered over the pixel footprint
+vec3 surf(vec3 p,float foot,out float edge){
+ float rho=length(p.xz);
+ vec2 q=vec2(rho-R0,p.y);
+ vec2 uv=vec2(atan(-p.z,p.x),atan(q.y,q.x))/(2.0*PI)+0.5+uOff;
+ vec2 tc=uv*uGrid;
+ float fx=foot/(2.0*PI*max(rho,0.25)/uGrid.x),fy=foot/(2.0*PI*r0/uGrid.y);
+ int n=int(clamp(ceil(max(fx,fy)),1.0,4.0));
+ vec3 acc=vec3(0.0);
+ for(int j=0;j<4;j++){if(j>=n)break;
+  for(int i=0;i<4;i++){if(i>=n)break;
+   vec2 off=((vec2(float(i),float(j))+0.5)/float(n)-0.5)*vec2(fx,fy);
+   vec2 c=floor(tc+off);c-=uGrid*floor(c/uGrid);
+   acc+=shade(texelFetch(uS,ivec2(c),0));
+  }}
+ vec2 g=min(fract(tc),1.0-fract(tc));
+ edge=mix(0.74,1.0,smoothstep(0.0,0.12,min(g.x,g.y)));
+ edge=mix(1.0,edge,1.0-smoothstep(0.15,0.45,max(fx,fy)));
+ return acc/float(n*n);
+}
+void main(){
+ vec2 uv=(gl_FragCoord.xy-0.5*uRes)/(0.5*uRes.y);
+ vec3 rd=normalize(uF*uFocal+uR*uv.x+uU*uv.y);
+ float pix=2.0/(uRes.y*uFocal);
+ vec3 bgc=uBg*(0.55+0.9*smoothstep(1.7,0.0,length(uv)));
+ float b=dot(uRo,rd),c=dot(uRo,uRo)-2.4,disc=b*b-c;
+ if(disc<=0.0){o=vec4(bgc,1.0);return;}
+ float sq=sqrt(disc),t=max(-b-sq,0.0),tEnd=-b+sq,md=1e9,tm=t;bool hit=false;
+ for(int i=0;i<84;i++){
+  float d=sd(uRo+rd*t);
+  if(d<md){md=d;tm=t;}
+  if(d<0.0004*t){hit=true;break;}
+  t+=d;if(t>tEnd)break;
+ }
+ float cov=hit?1.0:clamp(1.0-md/(tm*pix*1.1),0.0,1.0);
+ if(cov<=0.0){o=vec4(bgc,1.0);return;}
+ float tt=hit?t:tm;vec3 p=uRo+rd*tt;
+ float rho=length(p.xz);vec3 cd=vec3(p.x,0.0,p.z)/max(rho,1e-4);
+ vec3 n=normalize(p-cd*R0);
+ vec3 L=normalize(-uF*0.6+uU*0.65-uR*0.5);
+ float diff=max(dot(n,L),0.0),vd=max(dot(n,-rd),0.0);
+ float fres=pow(1.0-vd,3.0);
+ float spec=pow(max(dot(reflect(-L,n),-rd),0.0),36.0);
+ float rad=(rho-R0)/r0;
+ float ao=mix(0.5,1.0,smoothstep(-0.95,0.5,rad));
+ float edge;vec3 cc=surf(p,tt*pix,edge);
+ vec3 emis=max(cc-uBg,0.0)*edge;
+ vec3 base=vec3(0.045,0.055,0.075)+uBg*3.0;
+ vec3 col=base*(0.22+0.95*diff)*ao+emis*(0.75+0.45*diff)*(0.6+0.4*ao)+uGlow*fres*0.28+vec3(spec)*0.16*ao;
+ o=vec4(mix(bgc,col,cov),1.0);
+}`;
+
+/* ---------- gl setup ---------- */
+const hudErr=e=>{const n=document.createElement('div');n.id='nogl';n.textContent='Shader error: '+e.message.slice(0,400);document.body.appendChild(n);};
+let P={},tex=[null,null],fbo=[null,null],cur=0,GW=1024,GH=512;
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+function mk(fs){
+ const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,VS));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);
+ if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+ const u={},n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+ for(let i=0;i<n;i++){const inf=gl.getActiveUniform(p,i);u[inf.name]=gl.getUniformLocation(p,inf.name);}
+ return {p,u};
+}
+const VIEWS=()=>[P.view,P.torus];
+function build(){
+ P={sim:mk(FS_SIM),brush:mk(FS_BRUSH),rand:mk(FS_RAND),view:mk(FS_VIEW),torus:mk(FS_TORUS)};
+ gl.disable(gl.DITHER);gl.disable(gl.BLEND);gl.disable(gl.DEPTH_TEST);gl.activeTexture(gl.TEXTURE0);
+ for(const k of ['sim','brush','view','torus']){gl.useProgram(P[k].p);gl.uniform1i(P[k].u.uS,0);}
+ gl.useProgram(P.sim.p);gl.uniform1i(P.sim.u.uDecay,12);
+ gl.useProgram(P.torus.p);gl.uniform1f(P.torus.u.uFocal,FOCAL);
+}
+// The world is a GW x (GW/2) grid: width wraps round the big ring, height round the tube (R = 2r keeps cells roughly square).
+function makeState(w){
+ for(let i=0;i<2;i++){if(tex[i])gl.deleteTexture(tex[i]);if(fbo[i])gl.deleteFramebuffer(fbo[i]);}
+ GW=w;GH=w>>1;
+ for(let i=0;i<2;i++){
+  tex[i]=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex[i]);
+  gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,GW,GH);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
+  fbo[i]=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[i]);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex[i],0);
+  gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+ }
+ cur=0;
+ gl.useProgram(P.sim.p);gl.uniform2f(P.sim.u.uInv,1/GW,1/GH);
+ gl.useProgram(P.view.p);gl.uniform2f(P.view.u.uN,GW,GH);
+ gl.useProgram(P.torus.p);gl.uniform2f(P.torus.u.uGrid,GW,GH);
+ gl.useProgram(P.brush.p);gl.uniform2f(P.brush.u.uN,GW,GH);
+}
+
+/* ---------- state ---------- */
+const S={run:true,speed:2,tool:'draw',brush:3,rule:0,theme:0,pat:'Glider',rot:0,gen:0,view:'torus',spin:true,roll:.8,drift:0,saver:false};
+const off={x:0,y:0};   // map rotation (turns): x round the ring, y round the tube
+const cam={x:512,y:256,z:1};                 // flat view
+const orb={yaw:.45,pitch:.85,dist:4.5};      // torus orbit camera
+let dirty=true,acc=0,adapt=8,stepReq=0,CW=1,CH=1,dpr=1,gen2=0;
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+
+function setRule(i){
+ S.rule=i;const r=RULES[i];
+ const m=str=>[...str].reduce((a,d)=>a|(1<<+d),0);
+ gl.useProgram(P.sim.p);gl.uniform1i(P.sim.u.uB,m(r.b));gl.uniform1i(P.sim.u.uSu,m(r.s));gl.uniform1i(P.sim.u.uC,r.c);
+ for(const v of VIEWS()){gl.useProgram(v.p);gl.uniform1f(v.u.uStates,r.c);}
+ dirty=true;
+}
+function setTheme(i){
+ S.theme=i;const t=THEMES[i];
+ for(const v of VIEWS()){
+  gl.useProgram(v.p);const u=v.u;
+  gl.uniform3fv(u.uC0,hex(t.c0));gl.uniform3fv(u.uC1,hex(t.c1));gl.uniform3fv(u.uC2,hex(t.c2));
+  gl.uniform3fv(u.uBg,hex(t.bg));gl.uniform3fv(u.uGlow,hex(t.glow));
+ }
+ document.documentElement.style.background=t.bg;dirty=true;
+}
+const seed=()=>(Math.random()*4294967295)>>>0;
+function randomize(d){
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[1-cur]);gl.viewport(0,0,GW,GH);
+ gl.useProgram(P.rand.p);gl.uniform1f(P.rand.u.uD,d??RULES[S.rule].d);gl.uniform1ui(P.rand.u.uSeed,seed());
+ gl.drawArrays(gl.TRIANGLES,0,3);cur=1-cur;S.gen=0;dirty=true;
+}
+function clearAll(){
+ for(let i=0;i<2;i++){gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[i]);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);}
+ S.gen=0;dirty=true;
+}
+function runSteps(k){
+ gl.useProgram(P.sim.p);gl.viewport(0,0,GW,GH);
+ for(let i=0;i<k;i++){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[1-cur]);gl.bindTexture(gl.TEXTURE_2D,tex[cur]);
+  gl.drawArrays(gl.TRIANGLES,0,3);cur=1-cur;
+ }
+ S.gen+=k;gen2+=k;
+}
+function brushPass(a,b,mode){
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[1-cur]);gl.viewport(0,0,GW,GH);gl.bindTexture(gl.TEXTURE_2D,tex[cur]);
+ gl.useProgram(P.brush.p);const u=P.brush.u;
+ gl.uniform2f(u.uA,a[0],a[1]);gl.uniform2f(u.uB,b[0],b[1]);
+ gl.uniform1f(u.uR,S.brush/2);gl.uniform1i(u.uMode,mode);gl.uniform1f(u.uSpray,S.brush>6?.55:1);gl.uniform1ui(u.uSeed,seed());
+ gl.drawArrays(gl.TRIANGLES,0,3);cur=1-cur;dirty=true;
+}
+function patCells(name,rot){
+ const rows=PATS[name];let w=rows[0].length,h=rows.length,cells=[];
+ rows.forEach((r,y)=>[...r].forEach((c,x)=>{if(c==='O')cells.push([x,y]);}));
+ for(let k=0;k<rot;k++){cells=cells.map(([x,y])=>[h-1-y,x]);[w,h]=[h,w];}
+ return {cells,w,h};
+}
+const px4=new Uint8Array([1,0,255,255]);
+function stamp(c){
+ const {cells,w,h}=patCells(S.pat,S.rot);
+ const ox=Math.floor(c[0]-w/2),oy=Math.floor(c[1]+h/2);
+ gl.bindTexture(gl.TEXTURE_2D,tex[cur]);
+ for(const [x,y] of cells){
+  const tx=((ox+x)%GW+GW)%GW,ty=((oy-y)%GH+GH)%GH;
+  gl.texSubImage2D(gl.TEXTURE_2D,0,tx,ty,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px4);
+ }
+ dirty=true;
+}
+
+/* ---------- camera / view ---------- */
+function resize(){
+ dpr=Math.min(window.devicePixelRatio||1,2);
+ const r=canvas.getBoundingClientRect();
+ CW=Math.max(1,Math.round(r.width*dpr));CH=Math.max(1,Math.round(r.height*dpr));
+ if(canvas.width!==CW||canvas.height!==CH){canvas.width=CW;canvas.height=CH;}
+ dirty=true;
+}
+const v3={
+ n:a=>{const l=Math.hypot(...a)||1;return a.map(x=>x/l);},
+ x:(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],
+ d:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+};
+function camVecs(){
+ const cp=Math.cos(orb.pitch),sp=Math.sin(orb.pitch),cy=Math.cos(orb.yaw),sy=Math.sin(orb.yaw);
+ const ro=[orb.dist*cp*sy,orb.dist*sp,orb.dist*cp*cy];
+ const f=v3.n(ro.map(x=>-x)),r=v3.n(v3.x(f,[0,1,0])),u=v3.x(r,f);
+ return {ro,f,r,u};
+}
+function fit(){
+ if(S.view==='torus'){orb.pitch=.85;orb.dist=Math.max(4.5,3.5/(CW/CH));}
+ else{cam.x=GW/2;cam.y=GH/2;cam.z=Math.min(CW/GW,CH/GH)*.94;if(cam.z>=1)cam.z=Math.floor(cam.z*8)/8;}
+ dirty=true;updRing();
+}
+// flat view: screen -> cell
+function toCell(cx,cy){
+ const r=canvas.getBoundingClientRect(),s=CW/r.width;
+ return [cam.x+((cx-r.left)*s-CW/2)/cam.z, cam.y+((r.bottom-cy)*s-CH/2)/cam.z];
+}
+// torus view: screen -> cell by sphere-tracing the same SDF the shader uses
+function pickTorus(cx,cy){
+ const r=canvas.getBoundingClientRect();
+ const uvx=((cx-r.left)/r.width*CW-CW/2)/(.5*CH),uvy=((r.bottom-cy)/r.height*CH-CH/2)/(.5*CH);
+ const {ro,f,r:rt,u}=camVecs();
+ const rd=v3.n([f[0]*FOCAL+rt[0]*uvx+u[0]*uvy,f[1]*FOCAL+rt[1]*uvx+u[1]*uvy,f[2]*FOCAL+rt[2]*uvx+u[2]*uvy]);
+ const b=v3.d(ro,rd),c=v3.d(ro,ro)-2.4,disc=b*b-c;if(disc<=0)return null;
+ const sq=Math.sqrt(disc),tEnd=-b+sq;let t=Math.max(-b-sq,0);
+ for(let i=0;i<140;i++){
+  const p=[ro[0]+rd[0]*t,ro[1]+rd[1]*t,ro[2]+rd[2]*t];
+  const d=Math.hypot(Math.hypot(p[0],p[2])-1,p[1])-.5;
+  if(d<4e-4*t){
+   const rho=Math.hypot(p[0],p[2]);
+   let u0=Math.atan2(-p[2],p[0])/(2*Math.PI)+.5+off.x,v0=Math.atan2(p[1],rho-1)/(2*Math.PI)+.5+off.y;
+   u0-=Math.floor(u0);v0-=Math.floor(v0);
+   return [u0*GW,v0*GH];
+  }
+  t+=d;if(t>tEnd)return null;
+ }
+ return null;
+}
+const pick=(x,y)=>S.view==='torus'?pickTorus(x,y):toCell(x,y);
+function zoomAt(cx,cy,f){
+ if(S.view==='torus'){orb.dist=clamp(orb.dist/f,1.9,9);dirty=true;return;}
+ const b=toCell(cx,cy);cam.z=clamp(cam.z*f,.04,96);const a=toCell(cx,cy);
+ cam.x+=b[0]-a[0];cam.y+=b[1]-a[1];dirty=true;updRing();
+}
+function panPx(dx,dy){
+ if(S.view==='torus'){orb.yaw-=dx*.006;orb.pitch=clamp(orb.pitch+dy*.006,-1.5,1.5);dirty=true;return;}
+ const s=CW/canvas.getBoundingClientRect().width;cam.x-=dx*s/cam.z;cam.y+=dy*s/cam.z;dirty=true;
+}
+function render(){
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,CW,CH);
+ if(S.view==='torus'){
+  const {ro,f,r,u}=camVecs();
+  gl.useProgram(P.torus.p);const q=P.torus.u;
+  gl.uniform2f(q.uRes,CW,CH);gl.uniform3fv(q.uRo,ro);gl.uniform3fv(q.uF,f);gl.uniform3fv(q.uR,r);gl.uniform3fv(q.uU,u);gl.uniform2f(q.uOff,off.x,off.y);
+ }else{
+  gl.useProgram(P.view.p);const u=P.view.u;
+  gl.uniform2f(u.uRes,CW,CH);gl.uniform2f(u.uCam,cam.x,cam.y);gl.uniform1f(u.uZoom,cam.z);
+ }
+ gl.bindTexture(gl.TEXTURE_2D,tex[cur]);gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+/* ---------- input ---------- */
+const ptrs=new Map();
+let mode='none',painting=false,erasing=false,bFrom=null,bTo=null,gLast=null,hover=null,gap=false;
+function updRing(){
+ if(S.view==='torus'||!hover||S.tool==='stamp'||S.tool==='orbit'){ring.hidden=true;return;}
+ const d=Math.max(6,S.brush*cam.z/dpr);
+ ring.hidden=false;ring.className=(S.tool==='erase'||erasing)?'er':'';
+ ring.style.width=ring.style.height=d+'px';
+ ring.style.transform=`translate(${hover[0]-d/2}px,${hover[1]-d/2}px)`;
+}
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+canvas.addEventListener('pointerdown',e=>{
+ canvas.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(ptrs.size>=2){painting=false;mode='gesture';gLast=null;return;}
+ if(e.button===1||e.button===2||S.tool==='orbit'){mode='pan';return;}
+ const c=pick(e.clientX,e.clientY);
+ if(!c){mode='pan';return;}          // grabbed empty space: orbit instead of paint
+ mode='tool';gap=false;
+ if(S.tool==='stamp'){stamp(c);return;}
+ painting=true;erasing=S.tool==='erase'||e.shiftKey;bFrom=bTo=c;
+ if(e.pointerType==='mouse'){hover=[e.clientX,e.clientY];updRing();}
+});
+canvas.addEventListener('pointermove',e=>{
+ const p=ptrs.get(e.pointerId);
+ if(e.pointerType==='mouse'){hover=[e.clientX,e.clientY];updRing();}
+ if(!p)return;
+ const dx=e.clientX-p.x,dy=e.clientY-p.y;p.x=e.clientX;p.y=e.clientY;
+ if(mode==='gesture'&&ptrs.size>=2){
+  const [a,b]=[...ptrs.values()];
+  const mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2},dist=Math.hypot(a.x-b.x,a.y-b.y);
+  if(gLast&&gLast.d>0){zoomAt(mid.x,mid.y,dist/gLast.d);panPx(mid.x-gLast.x,mid.y-gLast.y);}
+  gLast={x:mid.x,y:mid.y,d:dist};
+ }else if(mode==='pan'){panPx(dx,dy);}
+ else if(mode==='tool'&&painting){
+  const c=pick(e.clientX,e.clientY);
+  if(!c)gap=true;else{if(gap){bFrom=c;gap=false;}bTo=c;}
+ }
+});
+const up=e=>{
+ ptrs.delete(e.pointerId);
+ if(ptrs.size===0){mode='none';painting=false;}
+ else if(mode==='gesture'){mode='none';painting=false;gLast=null;}
+ if(e.pointerType!=='mouse'){hover=null;updRing();}
+};
+canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);
+canvas.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse'&&!painting){hover=null;updRing();}});
+canvas.addEventListener('wheel',e=>{
+ e.preventDefault();let d=e.deltaY;if(e.deltaMode===1)d*=16;
+ zoomAt(e.clientX,e.clientY,Math.exp(-d*(e.ctrlKey?.01:.0016)));
+},{passive:false});
+
+/* ---------- UI ---------- */
+const fill=(sel,items)=>{sel.innerHTML=items.map((t,i)=>`<option value="${i}">${t}</option>`).join('');};
+const rl=r=>`${r.n} · B${r.b}/S${r.s}${r.c>2?'/C'+r.c:''}`;
+fill($('#rule'),RULES.map(rl));
+fill($('#theme'),THEMES.map(t=>t.n));
+const maxT=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+const SIZES=[512,1024,2048,4096,8192].filter(s=>s<=maxT);
+const sizeLbl=s=>{const c=s*(s>>1);return `${s} × ${s>>1} · ${c>=1e6?(c/1e6).toFixed(1)+'M':Math.round(c/1e3)+'k'} cells`;};
+$('#grid').innerHTML=SIZES.map(s=>`<option value="${s}">${sizeLbl(s)}</option>`).join('');
+$('#pat').innerHTML=Object.keys(PATS).map(k=>`<option>${k}</option>`).join('');
+
+function setTool(t){
+ S.tool=t;
+ for(const [k,id] of [['draw','tDraw'],['erase','tErase'],['stamp','tStamp'],['orbit','tOrbit']])$('#'+id).classList.toggle('on',t===k);
+ updRing();
+}
+function setView(v){
+ S.view=v;$('#vTorus').classList.toggle('on',v==='torus');$('#vFlat').classList.toggle('on',v==='flat');
+ $('#spin').disabled=v!=='torus';$('#spin').style.opacity=v==='torus'?1:.4;
+ fit();updRing();dirty=true;
+}
+function setSpeed(i){
+ S.speed=i;const v=SPEEDS[i];
+ $('#spLbl').textContent=v==='MAX'?'MAX auto':(v<1?'1/'+Math.round(1/v):v)+' /frame';
+ $('#speed').value=i;
+}
+function setPlay(on){S.run=on;$('#play').textContent=on?'❚❚':'▶';dirty=true;}
+function setSpin(on){S.spin=on;$('#spin').classList.toggle('on',on);dirty=true;}
+const blurAfter=el=>el.addEventListener('change',()=>el.blur());
+$('#play').onclick=e=>{setPlay(!S.run);e.currentTarget.blur();};
+$('#step').onclick=e=>{setPlay(false);stepReq++;e.currentTarget.blur();};
+$('#speed').oninput=e=>setSpeed(+e.target.value);
+$('#rule').onchange=e=>{setRule(+e.target.value);randomize();};
+$('#theme').onchange=e=>setTheme(+e.target.value);
+$('#grid').onchange=e=>{makeState(+e.target.value);randomize();fit();updWorld();};
+$('#pat').onchange=e=>{S.pat=e.target.value;S.rot=0;setTool('stamp');};
+$('#brush').oninput=e=>{S.brush=+e.target.value;$('#brLbl').textContent=S.brush+' cells';updRing();};
+$('#tDraw').onclick=()=>setTool('draw');$('#tErase').onclick=()=>setTool('erase');$('#tStamp').onclick=()=>setTool('stamp');$('#tOrbit').onclick=()=>setTool('orbit');
+$('#vTorus').onclick=()=>setView('torus');$('#vFlat').onclick=()=>setView('flat');
+$('#spin').onclick=e=>{setSpin(!S.spin);e.currentTarget.blur();};
+$('#rand').onclick=e=>{randomize();e.currentTarget.blur();};
+$('#clear').onclick=e=>{clearAll();e.currentTarget.blur();};
+$('#fit').onclick=e=>{fit();e.currentTarget.blur();};
+['#rule','#theme','#grid','#pat'].forEach(s=>blurAfter($(s)));
+const fmtR=v=>(+v).toFixed(1)+' rpm';
+function setRoll(v){S.roll=v;$('#roll').value=v;$('#rollLbl').textContent=fmtR(v);dirty=true;}
+function setDrift(v){S.drift=v;$('#drift').value=v;$('#driftLbl').textContent=fmtR(v);dirty=true;}
+$('#roll').oninput=e=>setRoll(+e.target.value);
+$('#drift').oninput=e=>setDrift(+e.target.value);
+/* screensaver: hide the UI, keep spinning/rolling, reseed when the world stalls, cycle rule + theme */
+let svAt=0,svCycle=0,svCheck=0,svPrev=-1,svSame=0,svLow=0,svMove=0,svLast=null;
+const blk=new Uint8Array(32*32*4);
+function liveSample(){
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[cur]);let n=0;
+ for(let i=0;i<16;i++){
+  const x=Math.floor((i%4)*GW/4+17),y=Math.floor(((i/4)|0)*GH/4+9);
+  gl.readPixels(x,y,32,32,gl.RGBA,gl.UNSIGNED_BYTE,blk);
+  for(let j=0;j<blk.length;j+=4)if(blk[j]===1)n++;
+ }
+ return n;
+}
+function cycleNext(){
+ let r;do{r=(Math.random()*RULES.length)|0;}while(r===S.rule);
+ let t;do{t=(Math.random()*THEMES.length)|0;}while(t===S.theme);
+ $('#rule').value=r;$('#theme').value=t;setRule(r);setTheme(t);randomize();
+ setRoll((Math.random()<.5?-1:1)*(.4+Math.random()*1.2));
+ svPrev=-1;svSame=svLow=0;
+}
+function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('on');setTimeout(()=>t.classList.remove('on'),2800);}
+function enterSaver(){
+ S.saver=true;document.body.classList.add('saver');
+ if(S.view!=='torus')setView('torus');
+ setSpin(true);setPlay(true);if(SPEEDS[S.speed]!=='MAX'&&S.speed<3)setSpeed(3);
+ svAt=svCycle=svCheck=performance.now();svMove=0;svLast=null;svPrev=-1;svSame=svLow=0;
+ try{const p=document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();p&&p.catch&&p.catch(()=>{});}catch(_){}
+ toast('Move the mouse or press any key to exit screensaver');
+}
+function exitSaver(){
+ if(!S.saver)return;S.saver=false;document.body.classList.remove('saver');
+ try{if(document.fullscreenElement)document.exitFullscreen();}catch(_){}
+}
+$('#saver').onclick=e=>{e.currentTarget.blur();enterSaver();};
+window.addEventListener('pointermove',e=>{
+ if(!S.saver||performance.now()-svAt<900)return;
+ if(svLast)svMove+=Math.hypot(e.clientX-svLast[0],e.clientY-svLast[1]);
+ svLast=[e.clientX,e.clientY];
+ if(svMove>28)exitSaver();
+},true);
+window.addEventListener('pointerdown',e=>{if(S.saver&&performance.now()-svAt>900){exitSaver();e.stopPropagation();}},true);
+const updWorld=()=>{$('#sGrid').textContent=`${GW}×${GH} torus`;};
+window.addEventListener('keydown',e=>{
+ if(S.saver){if(performance.now()-svAt>900){exitSaver();e.preventDefault();}return;}
+ if(e.ctrlKey||e.metaKey||e.altKey)return;
+ const t=e.target&&e.target.tagName;if(t==='SELECT')return;
+ const k=e.key.toLowerCase();
+ if(k===' '){e.preventDefault();if(!e.repeat)setPlay(!S.run);}
+ else if(k==='n'||k==='.'){setPlay(false);stepReq++;}
+ else if(k==='r')randomize();
+ else if(k==='c')clearAll();
+ else if(k==='f')fit();
+ else if(k==='v')setView(S.view==='torus'?'flat':'torus');
+ else if(k==='g')setSpin(!S.spin);
+ else if(k==='z')enterSaver();
+ else if(k==='e')setTool(S.tool==='erase'?'draw':'erase');
+ else if(k==='q'){S.rot=(S.rot+1)%4;}
+ else if(k==='['){S.brush=clamp(S.brush-1,1,48);$('#brush').value=S.brush;$('#brLbl').textContent=S.brush+' cells';updRing();}
+ else if(k===']'){S.brush=clamp(S.brush+1,1,48);$('#brush').value=S.brush;$('#brLbl').textContent=S.brush+' cells';updRing();}
+ else if(k==='arrowleft'||k==='a'){panPx(60,0);}
+ else if(k==='arrowright'||k==='d'){panPx(-60,0);}
+ else if(k==='arrowup'||k==='w'){panPx(0,60);}
+ else if(k==='arrowdown'||k==='s'){panPx(0,-60);}
+ else if(k==='+'||k==='='){zoomAt(innerWidth/2,innerHeight/2,1.25);}
+ else if(k==='-'){zoomAt(innerWidth/2,innerHeight/2,.8);}
+});
+
+/* ---------- main loop ---------- */
+let last=performance.now(),statT=last,fr=0,genMark=0;
+const probe=new Uint8Array(4);
+function frame(now){
+ requestAnimationFrame(frame);
+ fr++;
+ const dtf=Math.min(now-last,50);last=now;
+ if(painting&&bFrom&&bTo){brushPass(bFrom,bTo,erasing?0:1);bFrom=bTo;}
+ let k=stepReq;stepReq=0;
+ let max=false;
+ if(S.run){
+  const v=SPEEDS[S.speed];
+  if(v==='MAX'){
+   max=true;
+   const kk=Math.round(adapt),t0=performance.now();
+   runSteps(kk);
+   gl.bindFramebuffer(gl.FRAMEBUFFER,fbo[cur]);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,probe); // sync: measures real GPU time
+   const ms=performance.now()-t0;
+   adapt=clamp(adapt*clamp(Math.sqrt(9/Math.max(ms,.2)),.5,1.5),1,1024);
+  }else{acc+=v;k+=Math.floor(acc);acc-=Math.floor(acc);}
+ }
+ if(k>0)runSteps(k);
+ if(S.view==='torus'){
+  if(S.spin&&mode==='none'){orb.yaw-=dtf*.00014;dirty=true;}
+  if(S.roll||S.drift){off.y=(off.y+dtf*S.roll/60000)%1;off.x=(off.x+dtf*S.drift/60000)%1;dirty=true;}
+ }
+ if(S.saver){
+  if(now-svCycle>60000){svCycle=now;cycleNext();}
+  else if(now-svCheck>1500){
+   svCheck=now;const n=liveSample();
+   svLow=n<8?svLow+1:0;svSame=n===svPrev?svSame+1:0;svPrev=n;
+   if(svLow>=2||svSame>=5){randomize();svPrev=-1;svSame=svLow=0;}
+  }
+ }
+ if(S.run||dirty){render();dirty=false;}
+ const dt=now-statT;
+ if(dt>=500){
+  const gps=(gen2-genMark)/(dt/1000);genMark=gen2;
+  $('#sFps').textContent=(fr/(dt/1000)).toFixed(0);
+  $('#sGps').textContent=S.run?(gps>=1000?(gps/1000).toFixed(1)+'k':gps.toFixed(0)):'paused';
+  const cps=gps*GW*GH;
+  $('#sCps').textContent=S.run?(cps>=1e9?(cps/1e9).toFixed(2)+' G cells/s':(cps/1e6).toFixed(0)+' M cells/s'):'–';
+  $('#sGen').textContent=S.gen.toLocaleString('en-US');
+  fr=0;statT=now;
+ }
+}
+
+/* ---------- boot ---------- */
+function boot(){
+ try{build();}catch(err){hudErr(err);console.error(err);return false;}
+ makeState(+$('#grid').value||1024);
+ setRule(S.rule);setTheme(S.theme);
+ return true;
+}
+const defN=SIZES.includes(1024)?1024:SIZES[SIZES.length-1];
+$('#grid').value=defN;$('#rule').value=0;$('#theme').value=0;
+setRoll(S.roll);setDrift(S.drift);setSpeed(S.speed);$('#brLbl').textContent=S.brush+' cells';
+try{const x=gl.getExtension('WEBGL_debug_renderer_info');$('#gpu').textContent=x?gl.getParameter(x.UNMASKED_RENDERER_WEBGL):'WebGL2';}catch(_){$('#gpu').textContent='WebGL2';}
+$('#gpu').title=$('#gpu').textContent;
+if(boot()){
+ new ResizeObserver(resize).observe(canvas);resize();
+ randomize();fit();updWorld();setView('torus');
+ if(location.hash==='#saver')setTimeout(enterSaver,400);
+ canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();});
+ canvas.addEventListener('webglcontextrestored',()=>{if(boot()){randomize();fit();}});
+ requestAnimationFrame(frame);
+}
+})();
+</script>
+</body>
+</html>
